@@ -1,0 +1,32 @@
+{
+  "default": "deepseek:deepseek-flash",
+  "router_port": 17890,
+  "providers": {
+    "deepseek": {
+      "name": "DeepSeek",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "api_key": "",
+      "auth_type": "bearer",
+      "models": {
+        "deepseek-flash": {
+          "model": "deepseek-flash",
+          "label": "DeepSeek Flash (1M)",
+          "description": "DeepSeek · 快速模型（1M 上下文）",
+          "context": "1m"
+        },
+        "deepseek-v4-pro": {
+          "model": "deepseek-v4-pro",
+          "label": "DeepSeek V4 Pro",
+          "description": "DeepSeek · 更强推理"
+        }
+      }
+    }
+  },
+  "slots": {
+    "opus": "deepseek:deepseek-flash",
+    "fable": "deepseek:deepseek-v4-pro",
+    "sonnet": "deepseek:deepseek-flash",
+    "haiku": "deepseek:deepseek-flash"
+  },
+  "subagent": "deepseek:deepseek-flash"
+}

@@ -1,0 +1,18 @@
+# 构建产物
+dist/
+
+# Python
+__pycache__/
+*.pyc
+
+# 本地配置 / 密钥，绝不能提交
+providers.json
+*.key
+*.token
+.env
+.env.*
+
+# 编辑器 / 系统文件
+.DS_Store
+.idea/
+.vscode/
