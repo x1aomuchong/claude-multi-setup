@@ -4,6 +4,7 @@
   "providers": {
     "deepseek": {
       "name": "DeepSeek",
+      "protocol": "anthropic",
       "base_url": "https://api.deepseek.com/anthropic",
       "api_key": "",
       "auth_type": "bearer",

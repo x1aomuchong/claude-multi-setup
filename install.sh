@@ -20,6 +20,7 @@ EXAMPLE="$SCRIPT_DIR/providers.example.json"
 PYTHON_BIN="${PYTHON:-python3}"
 
 PROVIDER="${CC_PROVIDER:-}"
+PROTOCOL="${CC_PROTOCOL:-}"
 BASE_URL="${CC_BASE_URL:-}"
 API_KEY="${CC_API_KEY:-${DEEPSEEK_API_KEY:-}}"
 AUTH="${CC_AUTH:-}"
@@ -37,9 +38,10 @@ usage() {
 选项:
   --providers FILE    导入现成的 providers.json（可含 API Key）
   --key KEY           配置 API Key（默认按 DeepSeek 端点生成配置；也可用环境变量 CC_API_KEY）
-  --base-url URL      自定义端点地址（Anthropic Messages 兼容，默认 https://api.deepseek.com/anthropic）
-  --provider NAME     端点名称/模板名（如 deepseek、kimi、glm、qwen、anthropic、openrouter）
-  --auth TYPE         认证方式: bearer（默认）或 x-api-key
+  --base-url URL      自定义端点地址（默认 https://api.deepseek.com/anthropic）
+  --provider NAME     端点名称/模板名（cm templates 查看，如 deepseek、kimi、openai、glm-openai 等）
+  --protocol TYPE     协议: anthropic / openai-chat / openai-responses（默认随模板或 anthropic）
+  --auth TYPE         认证方式: bearer（默认）/ x-api-key / api-key / both / none
   --model SPEC        模型规格（可重复或用逗号分隔）: [key=]upstream[|显示名]
   -h, --help          显示本帮助
 
@@ -53,6 +55,8 @@ usage() {
   ./install.sh --key sk-xxxx
   ./install.sh --providers /path/to/providers.json
   ./install.sh --provider kimi --key sk-xxxx
+  ./install.sh --provider openai --key sk-xxxx
+  ./install.sh --protocol openai-chat --base-url https://example.com/v1 --key sk-xxxx --model my-model
 EOF
 }
 
@@ -75,6 +79,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "--provider 需要一个值"
       PROVIDER="$2"; shift 2 ;;
     --provider=*) PROVIDER="${1#*=}"; shift ;;
+    --protocol|--api)
+      [ $# -ge 2 ] || die "--protocol 需要一个值"
+      PROTOCOL="$2"; shift 2 ;;
+    --protocol=*|--api=*) PROTOCOL="${1#*=}"; shift ;;
     --auth)
       [ $# -ge 2 ] || die "--auth 需要一个值"
       AUTH="$2"; shift 2 ;;
@@ -92,8 +100,14 @@ done
 
 if [ -n "$AUTH" ]; then
   case "$AUTH" in
-    bearer|x-api-key|both|none) ;;
-    *) die "--auth 必须是 bearer / x-api-key / both / none" ;;
+    bearer|x-api-key|api-key|both|header|none) ;;
+    *) die "--auth 必须是 bearer / x-api-key / api-key / both / header / none" ;;
+  esac
+fi
+if [ -n "$PROTOCOL" ]; then
+  case "$PROTOCOL" in
+    anthropic|anthropic-messages|claude|openai-chat|openai-chat-completions|chat|openai|openai-responses|responses) ;;
+    *) die "--protocol 必须是 anthropic / openai-chat / openai-responses" ;;
   esac
 fi
 
@@ -290,6 +304,7 @@ export INSTALL_IMPORT_PROVIDERS="$IMPORT_PROVIDERS"
 export INSTALL_KEY="$API_KEY"
 export INSTALL_BASE_URL="$BASE_URL"
 export INSTALL_PROVIDER="$PROVIDER"
+export INSTALL_PROTOCOL="$PROTOCOL"
 export INSTALL_AUTH="$AUTH"
 export INSTALL_MODEL="$MODEL"
 export INSTALL_CC_PATH="$CLAUDE_MULTI_DIR/cc.py"
@@ -312,6 +327,7 @@ import_p = os.environ.get("INSTALL_IMPORT_PROVIDERS", "").strip()
 key = os.environ.get("INSTALL_KEY", "").strip()
 base_url_arg = os.environ.get("INSTALL_BASE_URL", "").strip()
 provider_arg = os.environ.get("INSTALL_PROVIDER", "").strip()
+protocol_arg = os.environ.get("INSTALL_PROTOCOL", "").strip().lower()
 auth_arg = os.environ.get("INSTALL_AUTH", "").strip().lower()
 model_arg = os.environ.get("INSTALL_MODEL", "").strip()
 cc_path = os.environ.get("INSTALL_CC_PATH", "")
@@ -325,6 +341,38 @@ if cc_path and Path(cc_path).exists():
         templates = getattr(mod, "TEMPLATES", {}) or {}
     except Exception as e:
         print(f"  [warn] 读取内置模板失败: {e}")
+
+PROTOCOL_ALIASES = {
+    "anthropic": "anthropic",
+    "anthropic-messages": "anthropic",
+    "claude": "anthropic",
+    "openai": "openai-chat",
+    "openai-chat": "openai-chat",
+    "openai-chat-completions": "openai-chat",
+    "chat": "openai-chat",
+    "openai-responses": "openai-responses",
+    "responses": "openai-responses",
+}
+
+def norm_protocol(value, default="anthropic"):
+    if not value:
+        return default
+    key = str(value).strip().lower()
+    if key not in PROTOCOL_ALIASES:
+        raise SystemExit(f"未知 protocol: {value!r}")
+    return PROTOCOL_ALIASES[key]
+
+def copy_template_extras(prov, tpl):
+    if not isinstance(tpl, dict):
+        return prov
+    for opt in (
+        "headers", "timeout", "max_tokens_field", "stream_options", "extra_body",
+        "emit_thinking", "map_effort", "reasoning_effort", "store",
+        "auth_header", "auth_prefix",
+    ):
+        if opt in tpl:
+            prov[opt] = tpl[opt]
+    return prov
 
 def write_private(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -478,7 +526,8 @@ def models_from_template(tpl):
         out[k] = {"model": up, "label": label, "description": tpl.get("name", "")}
     return out
 
-def build_fresh_config(pid, base_url, api_key, auth_type, model_specs, display_name):
+def build_fresh_config(pid, base_url, api_key, auth_type, model_specs, display_name,
+                       protocol="anthropic", tpl=None):
     models = {}
     for spec in model_specs:
         k, entry = parse_model_spec(spec, display_name)
@@ -488,18 +537,19 @@ def build_fresh_config(pid, base_url, api_key, auth_type, model_specs, display_n
     keys = list(models.keys())
     first = keys[0]
     second = keys[1] if len(keys) > 1 else first
+    prov = {
+        "name": display_name,
+        "protocol": protocol,
+        "base_url": base_url,
+        "api_key": api_key,
+        "auth_type": auth_type,
+        "models": models,
+    }
+    copy_template_extras(prov, tpl)
     return {
         "default": f"{pid}:{first}",
         "router_port": 17890,
-        "providers": {
-            pid: {
-                "name": display_name,
-                "base_url": base_url,
-                "api_key": api_key,
-                "auth_type": auth_type,
-                "models": models,
-            }
-        },
+        "providers": {pid: prov},
         "slots": {
             "opus": f"{pid}:{first}",
             "fable": f"{pid}:{second}",
@@ -555,28 +605,34 @@ if key:
         tpl = templates[pid]
     auth_type = auth_arg or (tpl.get("auth_type") if tpl else ("x-api-key" if "api.anthropic.com" in base_url else "bearer"))
     display_name = (tpl.get("name") if tpl else None) or pid
+    protocol = norm_protocol(
+        protocol_arg or (tpl.get("protocol") if tpl else None),
+        "anthropic",
+    )
 
     if model_arg:
         model_specs = [s.strip() for s in re.split(r"[,\n]", model_arg) if s.strip()]
     elif tpl:
         models = models_from_template(tpl)
         if not models:
-            raise SystemExit("模板没有模型")
+            print("  [error] 该模板没有预置模型，请用 --model 指定（例如 --model your-model-id）")
+            sys.exit(1)
         keys = list(models.keys())
         first = keys[0]
         second = keys[1] if len(keys) > 1 else first
+        prov = {
+            "name": display_name,
+            "protocol": protocol,
+            "base_url": base_url,
+            "api_key": key,
+            "auth_type": auth_type,
+            "models": models,
+        }
+        copy_template_extras(prov, tpl)
         raw = {
             "default": f"{pid}:{first}",
             "router_port": 17890,
-            "providers": {
-                pid: {
-                    "name": display_name,
-                    "base_url": base_url,
-                    "api_key": key,
-                    "auth_type": auth_type,
-                    "models": models,
-                }
-            },
+            "providers": {pid: prov},
             "slots": {
                 "opus": f"{pid}:{first}",
                 "fable": f"{pid}:{second}",
@@ -586,16 +642,16 @@ if key:
             "subagent": f"{pid}:{first}",
         }
         write_private(providers_p, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
-        print(f"  已生成配置: {providers_p}  (端点 {pid}, 模型 {len(models)} 个, 密钥已写入)")
+        print(f"  已生成配置: {providers_p}  (端点 {pid}, 协议 {protocol}, 模型 {len(models)} 个, 密钥已写入)")
         strip_provider_env()
         sys.exit(0)
     else:
         print("  [error] 自定义端点没有内置模板，请用 --model 指定模型（例如 --model my-model）")
         sys.exit(1)
 
-    raw = build_fresh_config(pid, base_url, key, auth_type, model_specs, display_name)
+    raw = build_fresh_config(pid, base_url, key, auth_type, model_specs, display_name, protocol, tpl)
     write_private(providers_p, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
-    print(f"  已生成配置: {providers_p}  (端点 {pid}, 模型 {len(model_specs)} 个, 密钥已写入)")
+    print(f"  已生成配置: {providers_p}  (端点 {pid}, 协议 {protocol}, 模型 {len(model_specs)} 个, 密钥已写入)")
     strip_provider_env()
     sys.exit(0)
 
@@ -678,6 +734,7 @@ if old_env is not None:
         "providers": {
             pid: {
                 "name": display_name,
+                "protocol": "anthropic",
                 "base_url": base_url,
                 "api_key": token,
                 "auth_type": old_auth,
